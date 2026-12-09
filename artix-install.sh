@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Minimal Artix Linux installer (runit, limine, ly, i3, connman+iwd)
+# Minimal Artix Linux installer (runit, limine, ly, i3, NetworkManager)
 # Run from the Artix base live ISO (runit) as root, with working internet.
 # Target: Intel i3-7020U, Intel graphics, UEFI, wipes ONE whole disk.
 # Layout: 512M ESP (/boot) + 4G swap + ext4 root (rest).
@@ -25,7 +25,7 @@ PKGS=(
   runit elogind-runit dbus-runit               # init + session/seat + dbus
   sudo                                         # sudo for $USERNAME
   limine                                       # bootloader
-  connman-runit iwd-runit                      # networking (connman frontend, iwd backend)
+  networkmanager-runit                         # networking (NetworkManager + wpa_supplicant)
   xorg-server xorg-xauth xf86-input-libinput  # X server, auth for ly, keyboard/touchpad
   mesa                                         # Intel GL (modesetting driver, no xf86-video-intel)
   i3-wm ly-runit                               # WM + login manager
@@ -38,7 +38,7 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die "Run as root."
 [[ -d /sys/firmware/efi/efivars ]] || die "Not booted in UEFI mode. This script is UEFI-only."
-ping -c1 -W3 artixlinux.org >/dev/null 2>&1 || die "No internet. Connect first (connmanctl / iwctl), then rerun."
+ping -c1 -W3 artixlinux.org >/dev/null 2>&1 || die "No internet. Connect first with the live ISO's network tools, then rerun."
 
 # ----------------------------- DISK -----------------------------------------
 mapfile -t DISKS < <(lsblk -dpno NAME,SIZE,MODEL -e 7,11)
@@ -135,7 +135,7 @@ echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/10-wheel
 chmod 440 /etc/sudoers.d/10-wheel
 
 # runit services
-for s in dbus elogind iwd connmand ly; do
+for s in dbus elogind NetworkManager ly; do
   [[ -d /etc/runit/sv/$s ]] || { echo "missing service: $s" >&2; exit 1; }
   ln -sf "/etc/runit/sv/$s" /etc/runit/runsvdir/default/
 done
@@ -155,5 +155,5 @@ rm -f /mnt/chroot-setup.sh
 umount -R /mnt
 echo
 echo "Install finished. Remove the USB and run: reboot"
-echo "Wifi after boot:  iwctl station wlan0 scan; iwctl station wlan0 connect <SSID>"
-echo "                  (or connmanctl)"
+echo "Wifi after boot:  nmtui"
+echo "                  (or: nmcli device wifi connect <SSID> password <PASSWORD>)"
