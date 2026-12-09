@@ -5,10 +5,10 @@
 #   * partitions + formats a disk (UEFI/GPT or BIOS/MBR, auto-detected)
 #   * installs runit or s6 as init
 #   * timezone, locale, hostname, root password, optional sudo user
-#   * GRUB bootloader (grub-efi on UEFI, grub-pc on BIOS)
+#   * Limine bootloader (UEFI: ESP mounted at /boot; BIOS: MBR + ext4 /boot)
 #   * connman network manager
 #   * unmounts and reboots
-#   * leaves /root/install-i3.sh in the new system to install i3 after reboot
+#   * leaves /root/install-i3.sh in the new system to install i3 + ly after reboot
 #
 # Run from the Artix live ISO as root, with a working internet connection:
 #       bash artix-install.sh
@@ -29,7 +29,7 @@ HOSTNAME="${HOSTNAME_NEW:-artix}"   # (HOSTNAME is a bash builtin, so use HOSTNA
 USERNAME="${USERNAME_NEW:-}"        # optional regular user (recommended for X/i3); empty = skip
 SWAP_SIZE_GIB="${SWAP_SIZE_GIB:-4}" # 0 = no swap partition
 KERNEL="${KERNEL:-linux}"           # linux | linux-lts | linux-zen
-EFI_SIZE_MIB=512
+EFI_SIZE_MIB=1024                   # ESP is mounted at /boot (holds kernels), so keep it roomy
 # -----------------------------------------------------------------------------
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -94,6 +94,7 @@ cat <<EOF
   Firmware:  $FIRMWARE
   Init:      $INIT
   Kernel:    $KERNEL
+  Bootloader: Limine
   Hostname:  $HOSTNAME
   Timezone:  $TIMEZONE
   Locale:    $LOCALE
@@ -150,13 +151,13 @@ mkfs.ext4 -F -L artixroot "$ROOT_PART"
 info "Mounting..."
 mount "$ROOT_PART" /mnt
 if [ "$FIRMWARE" = uefi ]; then
-    mkdir -p /mnt/boot/efi
-    mount "$EFI_PART" /mnt/boot/efi
+    mkdir -p /mnt/boot
+    mount "$EFI_PART" /mnt/boot
 fi
 [ -n "$SWAP_PART" ] && swapon "$SWAP_PART"
 
 # ---------------------------- BASE INSTALL -----------------------------------
-PKGS="base base-devel $KERNEL ${KERNEL}-headers linux-firmware nano grub connman"
+PKGS="base base-devel $KERNEL ${KERNEL}-headers linux-firmware nano limine connman"
 PKGS="$PKGS dbus-$INIT elogind-$INIT connman-$INIT"
 case "$INIT" in
     runit) PKGS="$PKGS runit" ;;
@@ -175,12 +176,15 @@ fstabgen -U /mnt >> /mnt/etc/fstab
 
 # ------------------------- CHROOT CONFIGURATION ------------------------------
 info "Preparing chroot script..."
+ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART")"
 ENVFILE=/mnt/root/install.env
 umask 077
 {
     printf 'INIT=%q\n'      "$INIT"
     printf 'FIRMWARE=%q\n'  "$FIRMWARE"
     printf 'DISK=%q\n'      "$DISK"
+    printf 'KERNEL=%q\n'    "$KERNEL"
+    printf 'ROOT_UUID=%q\n' "$ROOT_UUID"
     printf 'TIMEZONE=%q\n'  "$TIMEZONE"
     printf 'LOCALE=%q\n'    "$LOCALE"
     printf 'KEYMAP=%q\n'    "$KEYMAP"
@@ -231,14 +235,66 @@ if [ -n "$USERNAME" ]; then
     sed -i 's/^# \(%wheel ALL=(ALL:ALL) ALL\)/\1/' /etc/sudoers
 fi
 
-echo "==> Bootloader (GRUB, $FIRMWARE)"
+echo "==> Bootloader (Limine, $FIRMWARE)"
 if [ "$FIRMWARE" = uefi ]; then
-    grub-install --target=x86_64-efi --efi-directory=/boot/efi \
-                 --bootloader-id=Artix --recheck
+    # ESP is mounted at /boot: kernels, initramfs, limine.conf and the EFI binary all live on it
+    KPREFIX=""
+    CONF=/boot/limine.conf
+    mkdir -p /boot/EFI/BOOT
+    cp /usr/share/limine/BOOTX64.EFI /boot/EFI/BOOT/BOOTX64.EFI
+    efibootmgr --create --disk "$DISK" --part 1 --label "Artix Limine" \
+               --loader '\EFI\BOOT\BOOTX64.EFI' \
+        || echo "!! efibootmgr failed; firmware will still use the fallback path EFI/BOOT/BOOTX64.EFI"
+    HOOK_EXEC="/usr/bin/cp /usr/share/limine/BOOTX64.EFI /boot/EFI/BOOT/BOOTX64.EFI"
 else
-    grub-install --target=i386-pc --recheck "$DISK"
+    # BIOS: limine-bios.sys + config on the ext4 root, stage 1/2 written to the disk
+    KPREFIX="/boot"
+    CONF=/boot/limine/limine.conf
+    mkdir -p /boot/limine
+    cp /usr/share/limine/limine-bios.sys /boot/limine/
+    limine bios-install "$DISK"
+    HOOK_EXEC="/bin/sh -c 'cp /usr/share/limine/limine-bios.sys /boot/limine/ && limine bios-install $DISK'"
 fi
-grub-mkconfig -o /boot/grub/grub.cfg
+
+# Microcode images (if installed) are loaded before the initramfs
+UCODE=""
+for u in intel-ucode amd-ucode; do
+    if [ -f "/boot/$u.img" ]; then
+        UCODE="${UCODE}    module_path: boot():${KPREFIX}/$u.img
+"
+    fi
+done
+
+cat > "$CONF" <<EOF
+timeout: 5
+
+/Artix Linux
+    protocol: linux
+    path: boot():${KPREFIX}/vmlinuz-${KERNEL}
+    cmdline: root=UUID=${ROOT_UUID} rw quiet
+${UCODE}    module_path: boot():${KPREFIX}/initramfs-${KERNEL}.img
+
+/Artix Linux (fallback initramfs)
+    protocol: linux
+    path: boot():${KPREFIX}/vmlinuz-${KERNEL}
+    cmdline: root=UUID=${ROOT_UUID} rw
+${UCODE}    module_path: boot():${KPREFIX}/initramfs-${KERNEL}-fallback.img
+EOF
+
+# Keep the installed Limine binaries in sync after package upgrades
+mkdir -p /etc/pacman.d/hooks
+cat > /etc/pacman.d/hooks/limine.hook <<EOF
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = limine
+
+[Action]
+Description = Deploying Limine after upgrade...
+When = PostTransaction
+Exec = ${HOOK_EXEC}
+EOF
 
 echo "==> Enabling services ($INIT): dbus, elogind, connmand"
 enable_service dbus
@@ -253,27 +309,38 @@ rm -f /root/install.env /root/chroot-setup.sh
 CHROOT_EOF
 chmod 700 /mnt/root/chroot-setup.sh
 
-# --------------------- POST-REBOOT i3 INSTALL SCRIPT -------------------------
+# ------------------ POST-REBOOT i3 + LY INSTALL SCRIPT -----------------------
 cat > /mnt/root/install-i3.sh <<I3_EOF
 #!/bin/bash
 # Run this as root AFTER the first reboot (needs a working network).
+# Installs i3 + Xorg and the ly display manager, and enables ly at boot.
 set -euo pipefail
-USERNAME="$USERNAME"
+INIT="$INIT"
 
 pacman -Syu --noconfirm
 pacman -S --noconfirm --needed \\
     xorg-server xorg-xinit xorg-xrandr \\
     i3-wm i3status i3lock dmenu xterm \\
-    ttf-dejavu
+    ttf-dejavu \\
+    ly ly-\$INIT
 
-if [ -n "\$USERNAME" ] && id "\$USERNAME" >/dev/null 2>&1; then
-    HOME_DIR="\$(getent passwd "\$USERNAME" | cut -d: -f6)"
-    echo "exec i3" > "\$HOME_DIR/.xinitrc"
-    chown "\$USERNAME":"\$USERNAME" "\$HOME_DIR/.xinitrc"
-    echo "Done. Log in as \$USERNAME and run: startx"
-else
-    echo "i3 installed. Create a regular user, put 'exec i3' in ~/.xinitrc, then run: startx"
-fi
+# ly runs on tty2 by default, so the agetty/getty on tty2 must be disabled.
+case "\$INIT" in
+    runit)
+        rm -f /etc/runit/runsvdir/default/agetty-tty2
+        ln -sf /etc/runit/sv/ly /etc/runit/runsvdir/default/
+        ;;
+    s6)
+        for f in /etc/s6/adminsv/default/contents.d/*tty2*; do
+            [ -e "\$f" ] && rm -f "\$f"
+        done
+        touch /etc/s6/adminsv/default/contents.d/ly
+        s6-db-reload || echo "!! s6-db-reload failed; run it manually."
+        ;;
+esac
+
+echo
+echo "Done. Reboot, and ly will appear on tty2 (i3 is listed as a session)."
 I3_EOF
 chmod 700 /mnt/root/install-i3.sh
 
@@ -296,7 +363,8 @@ After reboot:
        ethernet -> connman handles it automatically
        wifi     -> connmanctl  (enable wifi / scan wifi / agent on /
                                 services / connect wifi_xxx)
-  3. Install i3:   sudo /root/install-i3.sh   (or run as root)
+  3. Install i3 + ly display manager:   sudo /root/install-i3.sh
+  4. Reboot; ly starts on tty2 and offers i3 as a session.
 EOF
 printf '\nReboot now? [Y/n] '
 read -r r
