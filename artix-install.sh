@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Minimal Artix Linux installer (runit, limine, ly, i3, NetworkManager)
+# Minimal Artix Linux installer (runit, limine, ly, i3, connman + iwd)
 # Run from the Artix base live ISO (runit) as root, with working internet.
-# Target: Intel i3-7020U, Intel graphics, UEFI, wipes ONE whole disk.
+# Target: Intel i3-7020U, Intel graphics, Realtek RTL8723DE wifi, UEFI,
+# wipes ONE whole disk.
 # Layout: 512M ESP (/boot) + 4G swap + ext4 root (rest).
 
 set -euo pipefail
@@ -14,19 +15,23 @@ TIMEZONE="Asia/Kolkata"
 LOCALE="en_US.UTF-8"
 KEYMAP="us"
 
-# Optional toggles (all OFF until you decide)
+# Optional toggles
 WITH_UCODE=0              # 1 = install intel-ucode and load it in limine
+RTW88_FIX=1               # 1 = RTL8723DE workaround (disable deep LPS + ASPM)
 EXTRA_PKGS=()             # e.g. EXTRA_PKGS=(nano dmenu i3status)
 # ----------------------------------------------------------------------------
 
 # Required packages, nothing else.
+# NOTE: do NOT add wpa_supplicant or networkmanager: connman would pick
+# wpa_supplicant over iwd if it is installed.
 PKGS=(
-  base mkinitcpio linux linux-firmware-intel   # system + kernel + Intel firmware (i915/wifi)
+  base mkinitcpio linux                        # system + kernel
+  linux-firmware-intel linux-firmware-realtek  # Intel GPU firmware + Realtek wifi (rtw88)
   runit elogind-runit dbus-runit               # init + session/seat + dbus
   sudo                                         # sudo for $USERNAME
   limine                                       # bootloader
-  networkmanager-runit                         # networking (NetworkManager + wpa_supplicant)
-  xorg-server xorg-xauth xf86-input-libinput  # X server, auth for ly, keyboard/touchpad
+  iwd-runit connman-runit                      # wifi backend (iwd) + network manager (connman)
+  xorg-server xorg-xauth xf86-input-libinput   # X server, auth for ly, keyboard/touchpad
   mesa                                         # Intel GL (modesetting driver, no xf86-video-intel)
   i3-wm ly-runit                               # WM + login manager
   xterm ttf-dejavu                             # a terminal + one font so i3 is usable
@@ -108,6 +113,31 @@ When = PostTransaction
 Exec = /usr/bin/cp /usr/share/limine/BOOTX64.EFI /boot/EFI/BOOT/BOOTX64.EFI
 EOF
 
+# ----------------------------- WIFI (iwd + connman) -------------------------
+# connman handles DHCP/DNS itself; iwd only does the wifi association.
+# (Leave iwd's EnableNetworkConfiguration off to avoid two DHCP clients.)
+mkdir -p /mnt/etc/iwd
+cat > /mnt/etc/iwd/main.conf <<'EOF'
+[General]
+EnableNetworkConfiguration=false
+EOF
+
+# Tell connman to prefer wifi/ethernet and ignore nothing else special.
+mkdir -p /mnt/etc/connman
+cat > /mnt/etc/connman/main.conf <<'EOF'
+[General]
+PreferredTechnologies=ethernet,wifi
+AllowHostnameUpdates=false
+EOF
+
+# RTL8723DE (rtw88) stability workaround
+if [[ $RTW88_FIX -eq 1 ]]; then
+  cat > /mnt/etc/modprobe.d/rtw88.conf <<'EOF'
+options rtw88_core disable_lps_deep=y
+options rtw88_pci disable_aspm=y
+EOF
+fi
+
 # ----------------------------- CHROOT SETUP ---------------------------------
 cat > /mnt/chroot-setup.sh <<'CHROOT'
 set -euo pipefail
@@ -134,8 +164,11 @@ echo "root:$PASSWORD" | chpasswd
 echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/10-wheel
 chmod 440 /etc/sudoers.d/10-wheel
 
-# runit services
-for s in dbus elogind NetworkManager ly; do
+# runit services (the connman service dir is named connmand or connman
+# depending on the package version, so detect it)
+CONNMAN_SV=connmand
+[[ -d /etc/runit/sv/connmand ]] || CONNMAN_SV=connman
+for s in dbus elogind iwd "$CONNMAN_SV" ly; do
   [[ -d /etc/runit/sv/$s ]] || { echo "missing service: $s" >&2; exit 1; }
   ln -sf "/etc/runit/sv/$s" /etc/runit/runsvdir/default/
 done
@@ -155,5 +188,12 @@ rm -f /mnt/chroot-setup.sh
 umount -R /mnt
 echo
 echo "Install finished. Remove the USB and run: reboot"
-echo "Wifi after boot:  nmtui"
-echo "                  (or: nmcli device wifi connect <SSID> password <PASSWORD>)"
+echo "Wifi after boot (connman + iwd):"
+echo "    connmanctl"
+echo "      > enable wifi"
+echo "      > scan wifi"
+echo "      > services"
+echo "      > agent on"
+echo "      > connect wifi_xxxx_managed_psk"
+echo "      > quit"
+echo "Or check what iwd sees: iwctl station wlan0 get-networks"
